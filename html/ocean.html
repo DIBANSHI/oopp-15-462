@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>A Little World Beneath the Waves</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #020818; cursor: none;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    }
+    canvas {
+      display: block; width: 100%; height: 100%;
+      position: absolute; top: 0; left: 0;
+    }
+    #ui {
+      position: absolute; top: 0; left: 0;
+      width: 100%; height: 100%;
+      pointer-events: none; z-index: 10;
+    }
+    .greeting {
+      position: absolute; top: 8%; left: 50%;
+      transform: translateX(-50%);
+      color: rgba(180, 230, 255, 0.55);
+      font-size: clamp(0.85rem, 2vw, 1.15rem);
+      letter-spacing: 0.18em; font-weight: 300;
+      text-align: center; opacity: 0;
+      animation: fadeInOut 7s ease-in-out forwards;
+      text-shadow: 0 0 20px rgba(100, 200, 255, 0.3);
+      pointer-events: none; white-space: nowrap;
+    }
+    @keyframes fadeInOut {
+      0% { opacity: 0; transform: translateX(-50%) translateY(8px); }
+      15% { opacity: 1; transform: translateX(-50%) translateY(0); }
+      70% { opacity: 1; }
+      100% { opacity: 0; transform: translateX(-50%) translateY(-4px); }
+    }
+    .sound-toggle {
+      position: absolute; bottom: 18px; right: 18px;
+      width: 36px; height: 36px; border-radius: 50%;
+      background: rgba(20, 40, 70, 0.45);
+      border: 1px solid rgba(100, 180, 255, 0.25);
+      color: rgba(160, 220, 255, 0.7); font-size: 14px;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; pointer-events: auto;
+      transition: background 0.3s, border-color 0.3s;
+      backdrop-filter: blur(4px);
+    }
+    .sound-toggle:hover {
+      background: rgba(30, 60, 100, 0.6);
+      border-color: rgba(120, 200, 255, 0.4);
+    }
+    .sound-toggle.muted { opacity: 0.5; }
+    @media (prefers-reduced-motion: reduce) {
+      .greeting { animation: none; opacity: 0.6; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="ocean"></canvas>
+  <div id="ui">
+    <div class="greeting">a little world beneath the waves</div>
+    <button class="sound-toggle muted" id="soundBtn" title="Toggle ambient sound" aria-label="Toggle sound">♪</button>
+  </div>
+
+  <script>
+(function () {
+  'use strict';
+
+  const CFG = {
+    maxFish: 28, maxParticles: 120, maxBubbles: 35, maxJelly: 5,
+    mainFishSize: 38, followChance: 0.55, exploreRadius: 0.35,
+  };
+
+  const canvas = document.getElementById('ocean');
+  const ctx = canvas.getContext('2d');
+  let W = 0, H = 0, dpr = 1;
+  let lastT = 0;
+  let mouse = { x: -9999, y: -9999, active: false, moved: false, lastMove: 0 };
+  let touchId = null;
+  let particles = [], bubbles = [], fish = [], jellies = [], corals = [];
+  let lightBeams = [], ripples = [], rareCreatures = [];
+  let mainFish = null, time = 0;
+  let reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
+  const angleDiff = (a, b) => {
+    let d = b - a;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  };
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function drawBackground(t) {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#0a1a3a');
+    g.addColorStop(0.25, '#061428');
+    g.addColorStop(0.55, '#030c1c');
+    g.addColorStop(0.8, '#020818');
+    g.addColorStop(1, '#01040e');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    const light = ctx.createRadialGradient(W * 0.5, -H * 0.1, 0, W * 0.5, H * 0.3, H * 0.9);
+    light.addColorStop(0, 'rgba(40, 140, 200, 0.12)');
+    light.addColorStop(0.4, 'rgba(20, 80, 140, 0.06)');
+    light.addColorStop(1, 'rgba(0, 20, 40, 0)');
+    ctx.fillStyle = light;
+    ctx.fillRect(0, 0, W, H);
+
+    lightBeams.forEach(b => {
+      const sway = Math.sin(t * 0.0003 + b.phase) * 0.015;
+      ctx.save();
+      ctx.translate(b.x + sway * W, 0);
+      ctx.rotate(b.angle + sway);
+      const bg = ctx.createLinearGradient(0, 0, 0, H * 0.85);
+      bg.addColorStop(0, `rgba(80, 180, 220, ${b.alpha * 0.09})`);
+      bg.addColorStop(0.5, `rgba(40, 120, 180, ${b.alpha * 0.04})`);
+      bg.addColorStop(1, 'rgba(20, 60, 100, 0)');
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.moveTo(-b.width * 0.5, 0);
+      ctx.lineTo(b.width * 0.5, 0);
+      ctx.lineTo(b.width * 0.15, H * 0.85);
+      ctx.lineTo(-b.width * 0.15, H * 0.85);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    });
+
+    const fog = ctx.createLinearGradient(0, H * 0.55, 0, H);
+    fog.addColorStop(0, 'rgba(2, 8, 24, 0)');
+    fog.addColorStop(1, 'rgba(1, 4, 14, 0.55)');
+    ctx.fillStyle = fog;
+    ctx.fillRect(0, H * 0.55, W, H * 0.45);
+  }
+
+  function initCorals() {
+    corals = [];
+    const count = Math.floor(W / 90) + 4;
+    for (let i = 0; i < count; i++) {
+      const x = (i / count) * W + rand(-30, 30);
+      const baseY = H - rand(20, 80);
+      const type = Math.floor(rand(0, 5));
+      const scale = rand(0.6, 1.35);
+      const hue = rand(160, 210);
+      const glowHue = [180, 270, 300, 40, 160][Math.floor(rand(0, 5))];
+      corals.push({
+        x, baseY, type, scale, hue, glowHue,
+        swayPhase: rand(0, Math.PI * 2),
+        swaySpeed: rand(0.0004, 0.0012),
+        branches: generateBranches(type, scale),
+        glowPulse: rand(0, Math.PI * 2),
+        glowSpeed: rand(0.001, 0.0025),
+      });
+    }
+  }
+
+  function generateBranches(type, scale) {
+    const branches = [];
+    if (type === 0) {
+      for (let i = 0; i < 5 + Math.floor(rand(0, 4)); i++) {
+        branches.push({ angle: rand(-1.1, 1.1), len: rand(25, 70) * scale, width: rand(3, 8) * scale, curve: rand(-0.4, 0.4), glow: Math.random() > 0.4 });
+      }
+    } else if (type === 1) {
+      for (let i = 0; i < 8; i++) {
+        branches.push({ angle: lerp(-1.2, 1.2, i / 7), len: rand(20, 55) * scale, width: rand(1.5, 4) * scale, curve: 0, glow: Math.random() > 0.5 });
+      }
+    } else if (type === 2) {
+      for (let i = 0; i < 12; i++) {
+        branches.push({ angle: rand(-Math.PI, Math.PI), len: rand(15, 40) * scale, width: rand(2, 5) * scale, curve: rand(-0.6, 0.6), glow: true });
+      }
+    } else if (type === 3) {
+      branches.push({ angle: rand(-0.2, 0.2), len: rand(60, 110) * scale, width: rand(4, 9) * scale, curve: rand(-0.3, 0.3), glow: true, segments: 4 + Math.floor(rand(0, 3)) });
+    } else {
+      branches.push({ angle: 0, len: rand(15, 35) * scale, width: rand(20, 45) * scale, curve: 0, glow: false, isRock: true });
+      for (let i = 0; i < 3; i++) {
+        branches.push({ angle: rand(-1, 1), len: rand(8, 20) * scale, width: rand(2, 4) * scale, curve: 0, glow: true });
+      }
+    }
+    return branches;
+  }
+
+  function drawCorals(t) {
+    corals.forEach(c => {
+      const sway = Math.sin(t * c.swaySpeed + c.swayPhase) * 0.08;
+      const glowAmt = 0.4 + 0.3 * Math.sin(t * c.glowSpeed + c.glowPulse);
+      ctx.save();
+      ctx.translate(c.x, c.baseY);
+      c.branches.forEach((b, bi) => {
+        ctx.save();
+        ctx.rotate(b.angle + sway * (0.6 + bi * 0.05));
+        if (b.isRock) {
+          ctx.fillStyle = `hsla(${c.hue}, 25%, 18%, 0.85)`;
+          ctx.beginPath();
+          ctx.ellipse(0, -b.len * 0.3, b.width * 0.5, b.len * 0.5, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          const grad = ctx.createLinearGradient(0, 0, 0, -b.len);
+          grad.addColorStop(0, `hsla(${c.hue}, 35%, 22%, 0.9)`);
+          grad.addColorStop(1, `hsla(${c.hue}, 40%, 35%, 0.7)`);
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = b.width;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          if (b.segments) {
+            const seg = b.len / b.segments;
+            for (let s = 1; s <= b.segments; s++) {
+              const bend = Math.sin(t * 0.001 + s) * 3;
+              ctx.lineTo(bend + b.curve * s * 4, -seg * s);
+            }
+          } else {
+            ctx.quadraticCurveTo(b.curve * 20, -b.len * 0.5, b.curve * 10, -b.len);
+          }
+          ctx.stroke();
+          if (b.glow) {
+            const tipX = b.curve * 10, tipY = -b.len, glowR = b.width * 1.8;
+            const gg = ctx.createRadialGradient(tipX, tipY, 0, tipX, tipY, glowR * 2.5);
+            gg.addColorStop(0, `hsla(${c.glowHue}, 80%, 70%, ${0.55 * glowAmt})`);
+            gg.addColorStop(0.4, `hsla(${c.glowHue}, 70%, 55%, ${0.2 * glowAmt})`);
+            gg.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = gg;
+            ctx.beginPath();
+            ctx.arc(tipX, tipY, glowR * 2.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = `hsla(${c.glowHue}, 90%, 75%, ${0.7 * glowAmt})`;
+            ctx.beginPath();
+            ctx.arc(tipX, tipY, glowR * 0.45, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      });
+      ctx.restore();
+    });
+  }
+
+  function initParticles() {
+    particles = [];
+    const n = reducedMotion ? 40 : CFG.maxParticles;
+    for (let i = 0; i < n; i++) {
+      particles.push({
+        x: rand(0, W), y: rand(0, H), r: rand(0.4, 2.2),
+        speed: rand(0.08, 0.35), drift: rand(-0.15, 0.15),
+        phase: rand(0, Math.PI * 2), alpha: rand(0.15, 0.7),
+        pulse: rand(0.0008, 0.0025), hue: rand(170, 210), depth: rand(0.2, 1),
+      });
+    }
+  }
+
+  function updateParticles(dt, t) {
+    particles.forEach(p => {
+      p.y -= p.speed * dt * 0.02;
+      p.x += p.drift * dt * 0.02 + Math.sin(t * 0.0005 + p.phase) * 0.02;
+      p.alpha = 0.2 + 0.5 * (0.5 + 0.5 * Math.sin(t * p.pulse + p.phase));
+      if (p.y < -10) { p.y = H + 10; p.x = rand(0, W); }
+      if (p.x < -20) p.x = W + 20;
+      if (p.x > W + 20) p.x = -20;
+    });
+  }
+
+  function drawParticles(t) {
+    particles.forEach(p => {
+      const a = p.alpha * p.depth;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * p.depth, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${p.hue}, 80%, 75%, ${a})`;
+      ctx.fill();
+      if (p.r > 1.4) {
+        const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r * 4);
+        g.addColorStop(0, `hsla(${p.hue}, 90%, 80%, ${a * 0.35})`);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r * 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+  }
+
+  function spawnBubble(x, y, force = false) {
+    if (bubbles.length >= CFG.maxBubbles && !force) return;
+    bubbles.push({
+      x: x + rand(-8, 8), y, r: rand(2, 9),
+      speed: rand(0.4, 1.4), wobble: rand(0.02, 0.08),
+      phase: rand(0, Math.PI * 2), alpha: rand(0.25, 0.55), life: 1, pop: false,
+    });
+  }
+
+  function updateBubbles(dt) {
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      b.y -= b.speed * dt * 0.04;
+      b.x += Math.sin(time * 0.002 + b.phase) * b.wobble * dt * 0.05;
+      b.life -= 0.0004 * dt;
+      if (b.y < -20 || b.life <= 0 || b.pop) {
+        if (b.pop) {
+          for (let k = 0; k < 5; k++) {
+            particles.push({
+              x: b.x + rand(-6, 6), y: b.y + rand(-6, 6), r: rand(0.5, 1.5),
+              speed: rand(0.5, 1.5), drift: rand(-0.5, 0.5), phase: rand(0, 6),
+              alpha: 0.8, pulse: 0.003, hue: 190, depth: 1,
+            });
+          }
+        }
+        bubbles.splice(i, 1);
+      }
+    }
+  }
+
+  function drawBubbles() {
+    bubbles.forEach(b => {
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(180, 230, 255, ${b.alpha * b.life})`;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(b.x - b.r * 0.3, b.y - b.r * 0.3, b.r * 0.3, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(220, 245, 255, ${b.alpha * 0.5 * b.life})`;
+      ctx.fill();
+    });
+  }
+
+  function spawnRipple(x, y) {
+    ripples.push({ x, y, r: 0, maxR: rand(40, 80), alpha: 0.5, life: 1 });
+  }
+
+  function updateRipples(dt) {
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const r = ripples[i];
+      r.r += 1.8 * dt * 0.06;
+      r.life -= 0.012 * dt * 0.06;
+      r.alpha = r.life * 0.5;
+      if (r.life <= 0) ripples.splice(i, 1);
+    }
+  }
+
+  function drawRipples() {
+    ripples.forEach(r => {
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(150, 220, 255, ${r.alpha})`;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, r.r * 0.6, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(180, 230, 255, ${r.alpha * 0.4})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    });
+  }
+
+  function initJellies() {
+    jellies = [];
+    const n = reducedMotion ? 2 : CFG.maxJelly;
+    for (let i = 0; i < n; i++) jellies.push(createJelly(rand(0, W), rand(H * 0.1, H * 0.7)));
+  }
+
+  function createJelly(x, y) {
+    const hue = [270, 190, 310, 200][Math.floor(rand(0, 4))];
+    return {
+      x, y, size: rand(18, 36), phase: rand(0, Math.PI * 2),
+      speed: rand(0.15, 0.4), drift: rand(-0.2, 0.2), hue,
+      tentacles: 6 + Math.floor(rand(0, 5)), pulse: rand(0.0015, 0.003), depth: rand(0.4, 0.9),
+    };
+  }
+
+  function updateJellies(dt, t) {
+    jellies.forEach(j => {
+      j.y -= j.speed * dt * 0.015;
+      j.x += j.drift * dt * 0.02 + Math.sin(t * 0.0004 + j.phase) * 0.15;
+      j.phase += j.pulse * dt;
+      if (j.y < -60) { j.y = H + 40; j.x = rand(0, W); }
+    });
+  }
+
+  function drawJellies(t) {
+    jellies.forEach(j => {
+      const pulse = 0.85 + 0.15 * Math.sin(j.phase);
+      const s = j.size * pulse * j.depth;
+      ctx.save();
+      ctx.translate(j.x, j.y);
+      ctx.globalAlpha = 0.55 * j.depth;
+      const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, s * 1.8);
+      glow.addColorStop(0, `hsla(${j.hue}, 70%, 70%, 0.35)`);
+      glow.addColorStop(0.5, `hsla(${j.hue}, 60%, 55%, 0.12)`);
+      glow.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, 0, s * 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, s * 0.9, s * 0.65, 0, Math.PI, 0, true);
+      ctx.fillStyle = `hsla(${j.hue}, 65%, 65%, 0.45)`;
+      ctx.fill();
+      ctx.strokeStyle = `hsla(${j.hue}, 80%, 80%, 0.5)`;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, s * 0.1, s * 0.35, s * 0.25, 0, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${j.hue}, 90%, 80%, 0.5)`;
+      ctx.fill();
+      for (let i = 0; i < j.tentacles; i++) {
+        const tx = (i / (j.tentacles - 1) - 0.5) * s * 1.4;
+        const lag = Math.sin(t * 0.002 + i * 0.7 + j.phase) * 8;
+        ctx.beginPath();
+        ctx.moveTo(tx, s * 0.3);
+        ctx.quadraticCurveTo(tx + lag * 0.5, s * 1.2, tx + lag, s * 2.2 + Math.sin(t * 0.0015 + i) * 6);
+        ctx.strokeStyle = `hsla(${j.hue}, 70%, 70%, 0.35)`;
+        ctx.lineWidth = 1.5;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+  }
+
+  const SPECIES = [
+    { name: 'cyan', bodyH: 185, accentH: 200, size: 1, school: true },
+    { name: 'violet', bodyH: 270, accentH: 290, size: 0.9, school: true },
+    { name: 'gold', bodyH: 45, accentH: 55, size: 0.7, school: false },
+    { name: 'silver', bodyH: 200, accentH: 190, size: 0.85, school: true },
+    { name: 'pink', bodyH: 320, accentH: 340, size: 0.75, school: false },
+    { name: 'teal', bodyH: 170, accentH: 160, size: 1.1, school: false },
+  ];
+
+  function createFish(isMain = false) {
+    const sp = isMain ? null : SPECIES[Math.floor(rand(0, SPECIES.length))];
+    const depth = isMain ? 1 : rand(0.35, 0.95);
+    const size = isMain ? CFG.mainFishSize : rand(10, 22) * (sp ? sp.size : 1) * depth;
+    return {
+      isMain, x: rand(W * 0.2, W * 0.8), y: rand(H * 0.2, H * 0.7),
+      vx: rand(-0.4, 0.4), vy: rand(-0.2, 0.2), angle: rand(-Math.PI, Math.PI),
+      targetAngle: 0, size, depth, species: sp,
+      pattern: isMain ? 'stars' : (Math.random() > 0.5 ? 'stripe' : 'spots'),
+      hue: isMain ? 185 : (sp ? sp.bodyH : 180),
+      accent: isMain ? 200 : (sp ? sp.accentH : 190),
+      tailPhase: rand(0, Math.PI * 2), finPhase: rand(0, Math.PI * 2),
+      bobPhase: rand(0, Math.PI * 2), glowPhase: rand(0, Math.PI * 2),
+      state: isMain ? 'EXPLORE' : 'WANDER', stateTimer: rand(2000, 6000),
+      targetX: 0, targetY: 0, curiosity: 0,
+      speed: isMain ? 1.1 : rand(0.5, 1.2), turnRate: isMain ? 0.045 : rand(0.02, 0.05),
+      schoolId: -1, spinTimer: 0, wiggle: 0,
+    };
+  }
+
+  function initFish() {
+    fish = [];
+    mainFish = createFish(true);
+    fish.push(mainFish);
+    let schoolCount = 0;
+    const n = reducedMotion ? 12 : CFG.maxFish;
+    for (let i = 0; i < n; i++) {
+      const f = createFish(false);
+      if (f.species && f.species.school && schoolCount < 3) {
+        f.schoolId = schoolCount;
+        if (i % 5 === 0) schoolCount++;
+      }
+      fish.push(f);
+    }
+  }
+
+  function updateMainFish(dt, t) {
+    const f = mainFish;
+    f.stateTimer -= dt;
+    const mouseDist = dist(f.x, f.y, mouse.x, mouse.y);
+    const mouseNear = mouse.active && mouseDist < 280;
+    const mouseFar = mouse.active && mouseDist > 420;
+
+    if (f.spinTimer > 0) {
+      f.spinTimer -= dt;
+      f.angle += 0.12 * dt * 0.06;
+      f.wiggle = Math.sin(t * 0.02) * 0.3;
+      if (f.spinTimer <= 0) {
+        f.state = 'EXPLORE';
+        f.stateTimer = rand(1500, 4000);
+        for (let i = 0; i < 6; i++) spawnBubble(f.x + rand(-15, 15), f.y + rand(-10, 10), true);
+      }
+    } else {
+      switch (f.state) {
+        case 'EXPLORE':
+        case 'IDLE':
+          if (mouseNear && mouse.moved && Math.random() < 0.008) {
+            f.state = 'CURIOUS';
+            f.stateTimer = rand(1200, 2800);
+            f.curiosity = 1;
+          } else if (f.stateTimer <= 0) {
+            f.targetX = clamp(f.x + rand(-W * 0.3, W * 0.3), 40, W - 40);
+            f.targetY = clamp(f.y + rand(-H * 0.25, H * 0.25), 50, H * 0.75);
+            f.state = 'EXPLORE';
+            f.stateTimer = rand(2500, 7000);
+          }
+          break;
+        case 'CURIOUS':
+          if (!mouse.active || mouseFar || f.stateTimer <= 0) {
+            f.state = Math.random() < 0.6 ? 'FOLLOW' : 'EXPLORE';
+            f.stateTimer = rand(2000, 5000);
+          }
+          break;
+        case 'FOLLOW':
+          if (!mouse.active || f.stateTimer <= 0 || mouseDist < 55) {
+            f.state = 'EXPLORE';
+            f.stateTimer = rand(2000, 5000);
+            f.curiosity = 0;
+          }
+          break;
+        case 'INVESTIGATE':
+          if (f.stateTimer <= 0) {
+            f.state = 'EXPLORE';
+            f.stateTimer = rand(1500, 4000);
+          }
+          break;
+      }
+    }
+
+    let desiredX = f.x, desiredY = f.y, maxSpeed = f.speed * 1.4;
+    if (f.state === 'FOLLOW' || f.state === 'CURIOUS') {
+      const dx = mouse.x - f.x, dy = mouse.y - f.y;
+      const d = Math.hypot(dx, dy) || 1, keep = 70;
+      desiredX = mouse.x - (dx / d) * keep;
+      desiredY = mouse.y - (dy / d) * keep;
+      maxSpeed = f.speed * (f.state === 'FOLLOW' ? 1.8 : 1.3);
+    } else if (f.state === 'INVESTIGATE') {
+      desiredX = f.targetX; desiredY = f.targetY; maxSpeed = f.speed * 1.5;
+    } else {
+      desiredX = f.targetX; desiredY = f.targetY; maxSpeed = f.speed;
+    }
+
+    const dx = desiredX - f.x, dy = desiredY - f.y;
+    const distToTarget = Math.hypot(dx, dy);
+    if (distToTarget > 8) {
+      f.targetAngle = Math.atan2(dy, dx);
+      let ad = angleDiff(f.angle, f.targetAngle);
+      f.angle += clamp(ad, -f.turnRate, f.turnRate) * dt * 0.06;
+      const accel = 0.012 * dt * 0.06;
+      f.vx += Math.cos(f.angle) * accel * maxSpeed;
+      f.vy += Math.sin(f.angle) * accel * maxSpeed;
+    }
+    f.vx *= 0.97; f.vy *= 0.97;
+    const spd = Math.hypot(f.vx, f.vy);
+    if (spd > maxSpeed) { f.vx = (f.vx / spd) * maxSpeed; f.vy = (f.vy / spd) * maxSpeed; }
+    f.x += f.vx * dt * 0.06; f.y += f.vy * dt * 0.06;
+    f.y += Math.sin(t * 0.0015 + f.bobPhase) * 0.15;
+    f.x = clamp(f.x, 30, W - 30); f.y = clamp(f.y, 40, H * 0.82);
+    const moveSpd = Math.hypot(f.vx, f.vy);
+    f.tailPhase += (0.18 + moveSpd * 0.12) * dt * 0.06;
+    f.finPhase += 0.08 * dt * 0.06;
+    f.glowPhase += 0.002 * dt;
+    if (moveSpd > 1.2 && Math.random() < 0.02) {
+      spawnBubble(f.x - Math.cos(f.angle) * 20, f.y - Math.sin(f.angle) * 10);
+    }
+  }
+
+  function updateOtherFish(dt, t) {
+    const schools = {};
+    fish.forEach(f => {
+      if (f.isMain || f.schoolId < 0) return;
+      if (!schools[f.schoolId]) schools[f.schoolId] = { x: 0, y: 0, n: 0 };
+      schools[f.schoolId].x += f.x; schools[f.schoolId].y += f.y; schools[f.schoolId].n++;
+    });
+    Object.keys(schools).forEach(k => {
+      schools[k].x /= schools[k].n; schools[k].y /= schools[k].n;
+    });
+
+    fish.forEach(f => {
+      if (f.isMain) return;
+      f.stateTimer -= dt;
+      if (f.stateTimer <= 0) {
+        f.targetX = clamp(f.x + rand(-180, 180), 20, W - 20);
+        f.targetY = clamp(f.y + rand(-100, 100), 40, H * 0.8);
+        f.stateTimer = rand(2000, 8000);
+        if (f.schoolId >= 0 && schools[f.schoolId]) {
+          const s = schools[f.schoolId];
+          f.targetX = s.x + rand(-60, 60); f.targetY = s.y + rand(-40, 40);
+        }
+      }
+      let desiredX = f.targetX, desiredY = f.targetY;
+      const dMain = dist(f.x, f.y, mainFish.x, mainFish.y);
+      if (dMain < 50) { desiredX += (f.x - mainFish.x) * 0.5; desiredY += (f.y - mainFish.y) * 0.5; }
+      if (f.schoolId >= 0 && schools[f.schoolId]) {
+        const s = schools[f.schoolId];
+        desiredX = lerp(desiredX, s.x, 0.3); desiredY = lerp(desiredY, s.y, 0.3);
+      }
+      const dx = desiredX - f.x, dy = desiredY - f.y;
+      f.targetAngle = Math.atan2(dy, dx);
+      let ad = angleDiff(f.angle, f.targetAngle);
+      f.angle += clamp(ad, -f.turnRate, f.turnRate) * dt * 0.06;
+      const accel = 0.008 * dt * 0.06;
+      f.vx += Math.cos(f.angle) * accel * f.speed;
+      f.vy += Math.sin(f.angle) * accel * f.speed;
+      f.vx *= 0.96; f.vy *= 0.96;
+      const spd = Math.hypot(f.vx, f.vy);
+      if (spd > f.speed) { f.vx = (f.vx / spd) * f.speed; f.vy = (f.vy / spd) * f.speed; }
+      f.x += f.vx * dt * 0.06; f.y += f.vy * dt * 0.06;
+      f.y += Math.sin(t * 0.001 + f.bobPhase) * 0.1;
+      f.x = clamp(f.x, 15, W - 15); f.y = clamp(f.y, 30, H * 0.85);
+      f.tailPhase += (0.14 + spd * 0.1) * dt * 0.06;
+      f.finPhase += 0.06 * dt * 0.06;
+      f.glowPhase += 0.0015 * dt;
+    });
+  }
+
+  function drawFishBody(f, t) {
+    const s = f.size;
+    const glow = 0.55 + 0.25 * Math.sin(f.glowPhase);
+    const tailSwing = Math.sin(f.tailPhase) * (0.35 + Math.hypot(f.vx, f.vy) * 0.15);
+    const finSwing = Math.sin(f.finPhase) * 0.25;
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    ctx.rotate(f.angle + (f.wiggle || 0));
+    ctx.globalAlpha = f.depth;
+    if (f.isMain) {
+      const hg = ctx.createRadialGradient(0, 0, 0, 0, 0, s * 2.8);
+      hg.addColorStop(0, `hsla(${f.hue}, 80%, 70%, ${0.18 * glow})`);
+      hg.addColorStop(0.5, `hsla(${f.hue}, 70%, 55%, ${0.07 * glow})`);
+      hg.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = hg;
+      ctx.beginPath();
+      ctx.arc(0, 0, s * 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.55, 0);
+    ctx.quadraticCurveTo(-s * 0.9, -s * 0.35 + tailSwing * s * 0.5, -s * 1.25, -s * 0.15 + tailSwing * s);
+    ctx.lineTo(-s * 1.15, 0);
+    ctx.quadraticCurveTo(-s * 0.9, s * 0.35 - tailSwing * s * 0.5, -s * 1.25, s * 0.15 - tailSwing * s);
+    ctx.closePath();
+    ctx.fillStyle = `hsla(${f.hue}, 55%, 45%, 0.85)`;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(0, 0, s * 0.7, s * 0.38, 0, 0, Math.PI * 2);
+    const bodyGrad = ctx.createLinearGradient(-s * 0.5, -s * 0.3, s * 0.5, s * 0.3);
+    bodyGrad.addColorStop(0, `hsla(${f.hue}, 65%, 55%, 0.95)`);
+    bodyGrad.addColorStop(0.5, `hsla(${f.hue}, 70%, 62%, 0.95)`);
+    bodyGrad.addColorStop(1, `hsla(${f.hue}, 60%, 48%, 0.9)`);
+    ctx.fillStyle = bodyGrad;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.1, -s * 0.35);
+    ctx.quadraticCurveTo(s * 0.05, -s * 0.7 + finSwing * s * 0.3, s * 0.25, -s * 0.3);
+    ctx.closePath();
+    ctx.fillStyle = `hsla(${f.hue}, 60%, 50%, 0.75)`;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(s * 0.05, s * 0.1);
+    ctx.quadraticCurveTo(s * 0.15, s * 0.45 + finSwing * s * 0.2, -s * 0.05, s * 0.35);
+    ctx.closePath();
+    ctx.fillStyle = `hsla(${f.hue}, 55%, 48%, 0.7)`;
+    ctx.fill();
+    if (f.pattern === 'stars' || f.isMain) {
+      const spots = f.isMain ? 7 : 4;
+      for (let i = 0; i < spots; i++) {
+        const sx = -s * 0.35 + (i / spots) * s * 0.7;
+        const sy = Math.sin(i * 1.7) * s * 0.12;
+        const sr = (f.isMain ? 1.8 : 1.2) * (0.7 + 0.3 * Math.sin(f.glowPhase + i));
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${f.accent}, 90%, 80%, ${0.7 * glow})`;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr * 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${f.accent}, 80%, 70%, ${0.2 * glow})`;
+        ctx.fill();
+      }
+    } else if (f.pattern === 'stripe') {
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.4, 0);
+      ctx.quadraticCurveTo(0, -s * 0.05, s * 0.45, 0);
+      ctx.strokeStyle = `hsla(${f.accent}, 85%, 75%, ${0.6 * glow})`;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    } else {
+      for (let i = 0; i < 3; i++) {
+        const sx = -s * 0.2 + i * s * 0.25;
+        ctx.beginPath();
+        ctx.arc(sx, 0, 1.5, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${f.accent}, 90%, 80%, ${0.65 * glow})`;
+        ctx.fill();
+      }
+    }
+    const eyeX = s * 0.35, eyeY = -s * 0.08;
+    ctx.beginPath();
+    ctx.arc(eyeX, eyeY, s * 0.12, 0, Math.PI * 2);
+    ctx.fillStyle = '#0a1525';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(eyeX + s * 0.03, eyeY - s * 0.03, s * 0.045, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(220, 245, 255, 0.9)';
+    ctx.fill();
+    if (f.isMain) {
+      ctx.beginPath();
+      ctx.arc(eyeX, eyeY, s * 0.18, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${f.accent}, 80%, 70%, 0.15)`;
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.ellipse(s * 0.2, -s * 0.12, s * 0.25, s * 0.12, -0.3, 0, Math.PI * 2);
+    ctx.fillStyle = `hsla(${f.hue}, 50%, 75%, 0.25)`;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawAllFish(t) {
+    const sorted = [...fish].sort((a, b) => a.depth - b.depth);
+    sorted.forEach(f => drawFishBody(f, t));
+  }
+
+  function maybeSpawnRare(t) {
+    if (rareCreatures.length > 0 || Math.random() > 0.0008) return;
+    const type = Math.random() < 0.5 ? 'seahorse' : 'manta';
+    rareCreatures.push({
+      type, x: Math.random() < 0.5 ? -80 : W + 80, y: rand(H * 0.2, H * 0.6),
+      vx: Math.random() < 0.5 ? rand(0.3, 0.6) : rand(-0.6, -0.3),
+      size: type === 'manta' ? rand(50, 80) : rand(18, 28),
+      phase: rand(0, 6), life: 1, depth: rand(0.3, 0.55),
+    });
+  }
+
+  function updateRare(dt) {
+    for (let i = rareCreatures.length - 1; i >= 0; i--) {
+      const r = rareCreatures[i];
+      r.x += r.vx * dt * 0.04;
+      r.y += Math.sin(time * 0.001 + r.phase) * 0.2;
+      r.phase += 0.002 * dt;
+      if (r.x < -120 || r.x > W + 120) rareCreatures.splice(i, 1);
+    }
+  }
+
+  function drawRare(t) {
+    rareCreatures.forEach(r => {
+      ctx.save();
+      ctx.translate(r.x, r.y);
+      ctx.globalAlpha = 0.45 * r.depth;
+      if (r.type === 'manta') {
+        const flap = Math.sin(r.phase * 2) * 0.15;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(r.size * 0.6, -r.size * 0.4 + flap * 20, r.size, 0);
+        ctx.quadraticCurveTo(r.size * 0.6, r.size * 0.25, 0, 0);
+        ctx.quadraticCurveTo(-r.size * 0.6, r.size * 0.25, -r.size, 0);
+        ctx.quadraticCurveTo(-r.size * 0.6, -r.size * 0.4 - flap * 20, 0, 0);
+        ctx.fillStyle = 'hsla(200, 40%, 40%, 0.5)';
+        ctx.fill();
+        ctx.strokeStyle = 'hsla(190, 80%, 70%, 0.3)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.ellipse(0, 0, r.size * 0.25, r.size * 0.5, 0.2, 0, Math.PI * 2);
+        ctx.fillStyle = 'hsla(45, 70%, 60%, 0.55)';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(r.size * 0.1, -r.size * 0.45, r.size * 0.18, 0, Math.PI * 2);
+        ctx.fill();
+        const g = ctx.createRadialGradient(0, 0, 0, 0, 0, r.size);
+        g.addColorStop(0, 'hsla(45, 90%, 70%, 0.25)');
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, r.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  function initBeams() {
+    lightBeams = [];
+    for (let i = 0; i < 5; i++) {
+      lightBeams.push({
+        x: rand(W * 0.1, W * 0.9), width: rand(40, 100),
+        angle: rand(-0.08, 0.08), alpha: rand(0.5, 1), phase: rand(0, Math.PI * 2),
+      });
+    }
+  }
+
+  function onPointerMove(x, y) {
+    mouse.x = x; mouse.y = y; mouse.active = true; mouse.moved = true; mouse.lastMove = performance.now();
+  }
+
+  function onPointerDown(x, y) {
+    mouse.x = x; mouse.y = y; mouse.active = true;
+    spawnRipple(x, y);
+    for (let i = 0; i < 4; i++) spawnBubble(x + rand(-15, 15), y + rand(-10, 10), true);
+    if (mainFish && dist(x, y, mainFish.x, mainFish.y) < mainFish.size * 1.6) {
+      mainFish.spinTimer = 900; mainFish.state = 'SPIN'; return;
+    }
+    corals.forEach(c => {
+      if (dist(x, y, c.x, c.baseY - 30) < 50) {
+        c.glowPulse = time * 0.001;
+        for (let i = 0; i < 3; i++) {
+          particles.push({
+            x: c.x + rand(-20, 20), y: c.baseY - rand(10, 50), r: rand(1, 2.5),
+            speed: rand(0.8, 1.8), drift: rand(-0.4, 0.4), phase: rand(0, 6),
+            alpha: 0.9, pulse: 0.004, hue: c.glowHue, depth: 1,
+          });
+        }
+      }
+    });
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      if (dist(x, y, bubbles[i].x, bubbles[i].y) < bubbles[i].r + 8) bubbles[i].pop = true;
+    }
+    if (mainFish && mainFish.state !== 'SPIN') {
+      mainFish.state = 'INVESTIGATE';
+      mainFish.targetX = x; mainFish.targetY = y; mainFish.stateTimer = 2500;
+    }
+  }
+
+  window.addEventListener('mousemove', e => onPointerMove(e.clientX, e.clientY));
+  window.addEventListener('mousedown', e => onPointerDown(e.clientX, e.clientY));
+  window.addEventListener('touchstart', e => {
+    e.preventDefault();
+    const t = e.changedTouches[0];
+    touchId = t.identifier;
+    onPointerMove(t.clientX, t.clientY);
+    onPointerDown(t.clientX, t.clientY);
+  }, { passive: false });
+  window.addEventListener('touchmove', e => {
+    e.preventDefault();
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === touchId) onPointerMove(e.changedTouches[i].clientX, e.changedTouches[i].clientY);
+    }
+  }, { passive: false });
+  window.addEventListener('touchend', e => {
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === touchId) touchId = null;
+    }
+  });
+  window.addEventListener('resize', () => { resize(); initCorals(); initBeams(); });
+
+  setInterval(() => {
+    if (performance.now() - mouse.lastMove > 2500) mouse.moved = false;
+  }, 500);
+
+  function drawCursor() {
+    if (!mouse.active || mouse.x < 0) return;
+    ctx.beginPath();
+    ctx.arc(mouse.x, mouse.y, 6, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(160, 220, 255, 0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(mouse.x, mouse.y, 2, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(180, 230, 255, 0.5)';
+    ctx.fill();
+  }
+
+  function frame(now) {
+    const dt = Math.min(now - lastT, 50);
+    lastT = now; time = now;
+    if (!reducedMotion) {
+      updateParticles(dt, time); updateBubbles(dt); updateRipples(dt);
+      updateJellies(dt, time); updateMainFish(dt, time); updateOtherFish(dt, time);
+      updateRare(dt); maybeSpawnRare(time);
+      if (Math.random() < 0.03) {
+        const c = corals[Math.floor(Math.random() * corals.length)];
+        if (c) spawnBubble(c.x + rand(-15, 15), c.baseY - 10);
+      }
+    } else {
+      updateMainFish(dt * 0.4, time); updateOtherFish(dt * 0.3, time);
+    }
+    drawBackground(time); drawCorals(time); drawRare(time); drawJellies(time);
+    drawParticles(time); drawAllFish(time); drawBubbles(); drawRipples(); drawCursor();
+    requestAnimationFrame(frame);
+  }
+
+  let audioCtx = null, ambientGain = null, isMuted = true;
+  function initAudio() {
+    if (audioCtx) return;
+    try {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      ambientGain = audioCtx.createGain();
+      ambientGain.gain.value = 0;
+      ambientGain.connect(audioCtx.destination);
+      const osc1 = audioCtx.createOscillator();
+      osc1.type = 'sine'; osc1.frequency.value = 60;
+      const g1 = audioCtx.createGain(); g1.gain.value = 0.015;
+      osc1.connect(g1); g1.connect(ambientGain); osc1.start();
+      const osc2 = audioCtx.createOscillator();
+      osc2.type = 'sine'; osc2.frequency.value = 90;
+      const g2 = audioCtx.createGain(); g2.gain.value = 0.01;
+      osc2.connect(g2); g2.connect(ambientGain); osc2.start();
+    } catch (e) {}
+  }
+
+  document.getElementById('soundBtn').addEventListener('click', () => {
+    isMuted = !isMuted;
+    document.getElementById('soundBtn').classList.toggle('muted', isMuted);
+    document.getElementById('soundBtn').textContent = isMuted ? '♪' : '♫';
+    if (!audioCtx) initAudio();
+    if (ambientGain) ambientGain.gain.linearRampToValueAtTime(isMuted ? 0 : 0.4, audioCtx.currentTime + 0.5);
+  });
+
+  resize();
+  initBeams();
+  initCorals();
+  initParticles();
+  initJellies();
+  initFish();
+  for (let i = 0; i < 8; i++) spawnBubble(rand(0, W), rand(H * 0.5, H));
+  lastT = performance.now();
+  requestAnimationFrame(frame);
+})();
+  </script>
+</body>
+</html>
